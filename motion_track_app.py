@@ -1,9 +1,71 @@
-import os, sys, cv2, math, threading, subprocess, tempfile
+import os, sys, cv2, math, threading, subprocess, tempfile, numpy as np
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk, ImageDraw
 
 TITLE = 'MotionTrack PC'
+
+def create_cv_tracker():
+    """Prefer CSRT for reliability; fall back to a fast tracker on smaller builds."""
+    names=('TrackerCSRT_create','TrackerKCF_create')
+    for namespace in (cv2, getattr(cv2,'legacy',None)):
+        if namespace is None: continue
+        for name in names:
+            factory=getattr(namespace,name,None)
+            if factory:
+                try:return factory()
+                except Exception:pass
+    flow=OpticalFlowBoxTracker()
+    if hasattr(cv2,'goodFeaturesToTrack') and hasattr(cv2,'calcOpticalFlowPyrLK'):return flow
+    for namespace in (cv2,getattr(cv2,'legacy',None)):
+        factory=getattr(namespace,'TrackerMIL_create',None) if namespace is not None else None
+        if factory:
+            try:return factory()
+            except Exception:pass
+    raise RuntimeError('Bản OpenCV này thiếu tracker và optical flow.')
+
+def safe_box(box,fw,fh):
+    x,y,w,h=[int(round(v)) for v in box]
+    x=max(0,min(fw-2,x)); y=max(0,min(fh-2,y))
+    w=max(2,min(fw-x,w)); h=max(2,min(fh-y,h))
+    return x,y,w,h
+
+def color_signature(frame,box):
+    x,y,w,h=safe_box(box,frame.shape[1],frame.shape[0])
+    # Favor the torso where clothing colors distinguish the selected player.
+    xa=x+int(w*.15); xb=max(xa+1,x+int(w*.85)); ya=y+int(h*.20); yb=max(ya+1,y+int(h*.78))
+    patch=frame[ya:yb,xa:xb]
+    if patch.size==0:return None
+    hsv=cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
+    hist=cv2.calcHist([hsv],[0,1],None,[24,16],[0,180,0,256])
+    return cv2.normalize(hist,None,0,1,cv2.NORM_MINMAX)
+
+def hist_similarity(a,b):
+    if a is None or b is None:return 0.0
+    return max(0.0,float(cv2.compareHist(a,b,cv2.HISTCMP_CORREL)))
+
+class OpticalFlowBoxTracker:
+    """Lightweight frame-to-frame motion tracker used between AI detections."""
+    def init(self,frame,box):
+        self.box=tuple(int(v) for v in box); self.prev=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY); self.points=None; self._seed(self.prev)
+        return True
+    def _seed(self,gray):
+        x,y,w,h=safe_box(self.box,gray.shape[1],gray.shape[0]); mask=np.zeros_like(gray)
+        mask[y:y+h,x:x+w]=255
+        self.points=cv2.goodFeaturesToTrack(gray,maxCorners=80,qualityLevel=.015,minDistance=4,mask=mask,blockSize=7)
+    def update(self,frame):
+        gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+        if self.points is None or len(self.points)<5:self.prev=gray; self._seed(gray); return False,self.box
+        nxt,status,_=cv2.calcOpticalFlowPyrLK(self.prev,gray,self.points,None,winSize=(31,31),maxLevel=3,criteria=(cv2.TERM_CRITERIA_EPS|cv2.TERM_CRITERIA_COUNT,20,.03))
+        if nxt is None or status is None:self.prev=gray; self._seed(gray); return False,self.box
+        good0=self.points[status.ravel()==1].reshape(-1,2); good1=nxt[status.ravel()==1].reshape(-1,2)
+        if len(good1)<5:self.prev=gray; self._seed(gray); return False,self.box
+        delta=np.median(good1-good0,axis=0); x,y,w,h=self.box; fw=gray.shape[1]; fh=gray.shape[0]
+        self.box=safe_box((x+delta[0],y+delta[1],w,h),fw,fh); x,y,w,h=self.box
+        inside=(good1[:,0]>=x)&(good1[:,0]<=x+w)&(good1[:,1]>=y)&(good1[:,1]<=y+h)
+        self.points=good1[inside].astype(np.float32).reshape(-1,1,2); self.prev=gray
+        if len(self.points)<20:self._seed(gray)
+        return True,self.box
 
 class MotionTrackApp:
     def __init__(self, root, source=None):
@@ -95,6 +157,9 @@ class MotionTrackApp:
         return max(2,basew//2*2),max(2,baseh//2*2)
     def export(self):
         if not self.path or not self.roi: messagebox.showinfo(TITLE,'Mở video rồi kéo khoanh chọn một người trước khi xuất.');return
+        if self.frame is not None:
+            fh,fw=self.frame.shape[:2]; _,_,rw,rh=self.roi
+            if rw*rh>fw*fh*.55: messagebox.showinfo(TITLE,'Vùng chọn đang quá lớn. Hãy khoanh sát quanh một học viên rồi xuất lại.');return
         try: secs=max(.5,min(float(self.duration.get()),600))
         except ValueError: messagebox.showerror(TITLE,'Thời lượng cần là số giây.');return
         p=filedialog.asksaveasfilename(title='Lưu video tracking',defaultextension='.mp4',initialfile='tracking.mp4',filetypes=[('MP4','*.mp4')])
@@ -111,24 +176,86 @@ class MotionTrackApp:
         try:
             cap=cv2.VideoCapture(self.path); fps=cap.get(cv2.CAP_PROP_FPS) or 30; fw=int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)); fh=int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             ow,oh=self.output_size(fw,fh); nframes=min(int(secs*fps),max(1,self.total-start))
-            x,y,bw,bh=roi; tracker=cv2.TrackerMIL_create(); cap.set(cv2.CAP_PROP_POS_FRAMES,start); ok,first=cap.read()
+            x,y,bw,bh=roi; tracker=create_cv_tracker(); cap.set(cv2.CAP_PROP_POS_FRAMES,start); ok,first=cap.read()
             if not ok:raise RuntimeError('Không đọc được khung hình đã chọn.')
             tracker.init(first,tuple(int(v) for v in roi)); smooth=self.smooth.get(); cx=x+bw/2; cy=y+bh/2; alpha=1-smooth
+            appearance=color_signature(first,roi); target_id=None; ai_model=None; ai_device='cpu'; ai_note='OpenCV CSRT dự phòng (chưa cài AI)'
+            detect_interval=3
+            try:
+                import torch
+                from ultralytics import YOLO
+                ai_device=0 if torch.cuda.is_available() else 'cpu'
+                ai_model=YOLO('yolo11n.pt')
+                ai_note='YOLO11n + BoT-SORT '+('(RTX GPU)' if ai_device==0 else '(CPU)')
+                detect_interval=1 if ai_device==0 else 3
+            except Exception:
+                ai_model=None
             try:
                 import imageio_ffmpeg
                 ff=imageio_ffmpeg.get_ffmpeg_exe()
             except Exception: ff='ffmpeg'
             temp=out+'.silent.mp4'
             cmd=[ff,'-y','-loglevel','error','-f','rawvideo','-pix_fmt','bgr24','-s',f'{ow}x{oh}','-r',str(fps),'-i','-','-an','-c:v','libx264','-preset','ultrafast','-crf','19',temp]
-            proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stderr=subprocess.PIPE)
+            popen_opts={'stdin':subprocess.PIPE,'stderr':subprocess.PIPE}
+            if os.name=='nt': popen_opts['creationflags']=getattr(subprocess,'CREATE_NO_WINDOW',0x08000000)
+            proc=subprocess.Popen(cmd,**popen_opts)
             frame=first
             for i in range(nframes):
                 if i:
                     ok,frame=cap.read()
                     if not ok:break
-                    good,box=tracker.update(frame)
-                    if good:
-                        tx,ty,tw,th=box; txc=tx+tw/2; tyc=ty+th/2; cx+=max(-fw*.035,min(fw*.035,(txc-cx)*alpha)); cy+=max(-fh*.035,min(fh*.035,(tyc-cy)*alpha))
+                # Keep a local tracker running every frame for brief detector misses.
+                cv_good,cv_box=tracker.update(frame) if i else (True,roi)
+                chosen=None
+                if ai_model is not None and i%detect_interval==0:
+                    try:
+                        results=ai_model.track(frame,persist=True,tracker='botsort.yaml',classes=[0],imgsz=960 if ai_device==0 else 640,conf=.12,device=ai_device,verbose=False)
+                        dets=[]
+                        if results and results[0].boxes is not None:
+                            boxes=results[0].boxes
+                            xyxy=boxes.xyxy.cpu().numpy(); ids=boxes.id.cpu().numpy().astype(int) if boxes.id is not None else [-1]*len(xyxy)
+                            for b,tid in zip(xyxy,ids):
+                                xx,yy,xx2,yy2=b; tid=int(tid); dets.append((tid if tid>=0 else None,(xx,yy,xx2-xx,yy2-yy)))
+                        # Keep the current persistent ID whenever it is present.
+                        if target_id is not None:
+                            chosen=next((b for tid,b in dets if tid==target_id),None)
+                        if chosen is None and dets:
+                            prior=(cx,cy); best_score=-1; best=None
+                            for tid,b in dets:
+                                bx,by,bw0,bh0=b; mx=bx+bw0/2; my=by+bh0/2
+                                dist=math.hypot(mx-prior[0],my-prior[1]); radius=max(220,math.hypot(bw0,bh0)*4)
+                                motion=max(0.0,1.0-dist/radius)
+                                app=hist_similarity(appearance,color_signature(frame,b))
+                                overlap=0.0
+                                if cv_good:
+                                    ix,iy,iw,ih=cv_box; inter=max(0,min(ix+iw,bx+bw0)-max(ix,bx))*max(0,min(iy+ih,by+bh0)-max(iy,by))
+                                    overlap=inter/max(1,iw*ih+bw0*bh0-inter)
+                                if i==0 and target_id is None:
+                                    rx,ry,rw,rh=roi; inter0=max(0,min(rx+rw,bx+bw0)-max(rx,bx))*max(0,min(ry+rh,by+bh0)-max(ry,by))
+                                    roi_match=inter0/max(1,rw*rh)
+                                    if bx<=rx+rw/2<=bx+bw0 and by<=ry+rh/2<=by+bh0:roi_match=max(roi_match,.85)
+                                    score=.70*roi_match+.15*app+.15*motion
+                                else:score=.48*motion+.42*app+.10*overlap
+                                if score>best_score:best_score=score; best=(tid,b)
+                            if best and best_score>=.20:
+                                target_id,best_box=best; chosen=best_box
+                        if chosen is not None:
+                            chosen=safe_box(chosen,fw,fh)
+                            # Re-anchor the local tracker occasionally to recover quickly after blur/occlusion.
+                            if isinstance(tracker,OpticalFlowBoxTracker) or (i%8==0 and i>0):
+                                tracker=create_cv_tracker(); tracker.init(frame,chosen)
+                        elif cv_good:
+                            chosen=safe_box(cv_box,fw,fh)
+                    except Exception:
+                        ai_model=None; ai_note='OpenCV tracker (AI bị lỗi khi infer)'
+                elif ai_model is not None:
+                    if cv_good: chosen=safe_box(cv_box,fw,fh)
+                elif cv_good:
+                    chosen=safe_box(cv_box,fw,fh)
+                if chosen:
+                    tx,ty,tw,th=chosen; txc=tx+tw/2; tyc=ty+th/2
+                    dx=txc-cx; dy=tyc-cy; jump=math.hypot(dx,dy)/max(1,math.hypot(ow/self.zoom.get(),oh/self.zoom.get()))
+                    gain=max(alpha,min(.62,jump*.30)); cx+=max(-fw*.055,min(fw*.055,dx*gain)); cy+=max(-fh*.055,min(fh*.055,dy*gain))
                 # crop follows selected subject; crop dimensions set by requested aspect/zoom
                 cropw=min(fw,max(2,int(ow/self.zoom.get()))); croph=min(fh,max(2,int(oh/self.zoom.get())))
                 if cropw/croph > ow/oh:cropw=int(croph*ow/oh)
@@ -143,7 +270,7 @@ class MotionTrackApp:
             m=subprocess.run(mux,capture_output=True,text=True)
             if m.returncode:os.replace(temp,out)
             else:os.remove(temp)
-            self.worker_done='Xuất xong: '+out
+            self.worker_done='Xuất xong: '+out+' | '+ai_note
         except Exception as e:
             if proc and proc.poll() is None:proc.kill()
             self.worker_done='Lỗi xuất video: '+str(e)

@@ -44,6 +44,40 @@ def hist_similarity(a,b):
     if a is None or b is None:return 0.0
     return max(0.0,float(cv2.compareHist(a,b,cv2.HISTCMP_CORREL)))
 
+def overlaps_mask(box,mask_boxes):
+    x,y,w,h=box; cx=x+w/2; cy=y+h/2
+    for mx,my,mw,mh in mask_boxes:
+        if mx<=cx<=mx+mw and my<=cy<=my+mh:return True
+        inter=max(0,min(x+w,mx+mw)-max(x,mx))*max(0,min(y+h,my+mh)-max(y,my))
+        if inter/max(1,min(w*h,mw*mh))>.35:return True
+    return False
+
+def overlap_fraction(a,b):
+    ax,ay,aw,ah=a; bx,by,bw,bh=b
+    inter=max(0,min(ax+aw,bx+bw)-max(ax,bx))*max(0,min(ay+ah,by+bh)-max(ay,by))
+    return inter/max(1,min(aw*ah,bw*bh))
+
+def draw_icon_mask(frame,box,icon):
+    """Opaque sticker mask used both in AI scan frames and exported video."""
+    x,y,w,h=safe_box(box,frame.shape[1],frame.shape[0]); rgb=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
+    im=Image.fromarray(rgb); d=ImageDraw.Draw(im); pad=max(1,int(min(w,h)*.025)); rect=(x+pad,y+pad,x+w-pad,y+h-pad)
+    palette={'Mặt cười':(255,201,25),'Ngôi sao':(58,92,221),'Tia chớp':(151,65,194)}
+    fill=palette.get(icon,(255,201,25)); d.rounded_rectangle(rect,radius=max(3,int(min(w,h)*.08)),fill=fill,outline=(255,255,255),width=max(2,int(min(w,h)*.018)))
+    cx=x+w/2; cy=y+h/2; r=max(4,min(w,h)*.33)
+    if icon=='Mặt cười':
+        d.ellipse((cx-r,cy-r,cx+r,cy+r),fill=(255,231,94),outline=(42,34,16),width=max(2,int(r*.08)))
+        er=max(2,int(r*.10)); d.ellipse((cx-r*.38-er,cy-r*.28-er,cx-r*.38+er,cy-r*.28+er),fill=(28,25,20)); d.ellipse((cx+r*.38-er,cy-r*.28-er,cx+r*.38+er,cy-r*.28+er),fill=(28,25,20))
+        d.arc((cx-r*.45,cy-r*.08,cx+r*.45,cy+r*.55),5,175,fill=(28,25,20),width=max(2,int(r*.10)))
+    elif icon=='Ngôi sao':
+        pts=[]
+        for j in range(10):
+            a=-math.pi/2+j*math.pi/5; rr=r if j%2==0 else r*.45; pts.append((cx+math.cos(a)*rr,cy+math.sin(a)*rr))
+        d.polygon(pts,fill=(255,226,54),outline=(255,255,255))
+    else:
+        pts=[(cx-r*.12,cy-r),(cx+r*.42,cy-r*.1),(cx+r*.12,cy-r*.1),(cx+r*.25,cy+r),(cx-r*.42,cy+r*.05),(cx-r*.1,cy+r*.05)]
+        d.polygon(pts,fill=(255,239,79),outline=(255,255,255))
+    return cv2.cvtColor(np.asarray(im),cv2.COLOR_RGB2BGR)
+
 class OpticalFlowBoxTracker:
     """Lightweight frame-to-frame motion tracker used between AI detections."""
     def init(self,frame,box):
@@ -69,10 +103,11 @@ class OpticalFlowBoxTracker:
 
 class MotionTrackApp:
     def __init__(self, root, source=None):
-        self.root=root; root.title(TITLE); root.geometry('1100x760'); root.minsize(850,600)
-        self.cap=None; self.path=''; self.frame=None; self.photo=None; self.roi=None; self.drag=None
+        self.root=root; root.title(TITLE); root.geometry('1400x820'); root.minsize(1050,650)
+        self.cap=None; self.path=''; self.frame=None; self.photo=None; self.roi=None; self.cover_rois=[]; self.drag=None
         self.fps=30; self.total=0; self.pos=0; self.playing=False; self.busy=False; self.scale=1; self.offset=(0,0)
         self.status=tk.StringVar(value='Mở video, chọn thời điểm có người rõ, rồi kéo chuột khoanh người đó.')
+        self.selection_mode=tk.StringVar(value='Bám theo người'); self.icon_choice=tk.StringVar(value='Mặt cười')
         self._ui()
         if source and os.path.isfile(source): self.open_video(source)
 
@@ -90,6 +125,13 @@ class MotionTrackApp:
         tk.Label(bar,text='Giây',fg='white',bg='#22262b').pack(side='left',padx=(12,4))
         self.duration=tk.StringVar(value='10'); tk.Entry(bar,textvariable=self.duration,width=5).pack(side='left')
         tk.Button(bar,text='Xuất clip',command=self.export,bg='#00aeb8',fg='white',relief='flat',padx=16,pady=7).pack(side='right',padx=4)
+        coverbar=tk.Frame(self.root,bg='#1b1e23',padx=12,pady=6); coverbar.pack(fill='x')
+        tk.Label(coverbar,text='Khi kéo chọn:',fg='white',bg='#1b1e23').pack(side='left',padx=(0,6))
+        ttk.Combobox(coverbar,textvariable=self.selection_mode,state='readonly',width=18,values=['Bám theo người','Che & loại trừ']).pack(side='left')
+        tk.Label(coverbar,text='Icon che:',fg='white',bg='#1b1e23').pack(side='left',padx=(16,6))
+        ttk.Combobox(coverbar,textvariable=self.icon_choice,state='readonly',width=13,values=['Mặt cười','Ngôi sao','Tia chớp']).pack(side='left')
+        tk.Button(coverbar,text='Xóa tất cả vùng che',command=self.clear_covers,bg='#343a40',fg='white',relief='flat',padx=9,pady=5).pack(side='left',padx=12)
+        tk.Label(coverbar,text='Ở chế độ Che: khoanh trọn người cần loại. Icon che kín họ trong khung hình AI quét và video xuất.',fg='#aeb9c2',bg='#1b1e23',anchor='w').pack(side='left',fill='x',expand=True)
         self.canvas=tk.Canvas(self.root,bg='#090a0c',highlightthickness=0,cursor='crosshair'); self.canvas.pack(fill='both',expand=True,padx=10,pady=(10,4))
         self.canvas.bind('<ButtonPress-1>',self.down); self.canvas.bind('<B1-Motion>',self.move); self.canvas.bind('<ButtonRelease-1>',self.up); self.canvas.bind('<Configure>',lambda e:self.show_frame())
         bottom=tk.Frame(self.root,bg='#17191d',padx=10,pady=7); bottom.pack(fill='x')
@@ -103,7 +145,7 @@ class MotionTrackApp:
         if self.cap:self.cap.release()
         c=cv2.VideoCapture(p)
         if not c.isOpened(): messagebox.showerror(TITLE,'Không mở được video.'); return
-        self.cap=c; self.path=p; self.fps=c.get(cv2.CAP_PROP_FPS) or 30; self.total=int(c.get(cv2.CAP_PROP_FRAME_COUNT)); self.pos=0; self.roi=None
+        self.cap=c; self.path=p; self.fps=c.get(cv2.CAP_PROP_FPS) or 30; self.total=int(c.get(cv2.CAP_PROP_FRAME_COUNT)); self.pos=0; self.roi=None; self.cover_rois=[]
         self.seek.configure(to=max(1,self.total-1)); self.read_frame(0)
         self.status.set(f'{os.path.basename(p)}  |  {self.total/max(1,self.fps):.1f}s — kéo khoanh quanh học viên cần bám.')
     def read_frame(self,n):
@@ -130,23 +172,38 @@ class MotionTrackApp:
             self.root.after(120,self.show_frame); return
         s=min(cw/w,ch/h); self.scale=s
         rw,rh=int(w*s),int(h*s); self.offset=((cw-rw)//2,(ch-rh)//2)
-        rgb=cv2.cvtColor(self.frame,cv2.COLOR_BGR2RGB); im=Image.fromarray(rgb).resize((rw,rh)); self.photo=ImageTk.PhotoImage(im)
+        preview=self.frame.copy()
+        for item in self.cover_rois: preview=draw_icon_mask(preview,item['roi'],item['icon'])
+        rgb=cv2.cvtColor(preview,cv2.COLOR_BGR2RGB); im=Image.fromarray(rgb).resize((rw,rh)); self.photo=ImageTk.PhotoImage(im)
         self.canvas.delete('all'); ox,oy=self.offset; self.canvas.create_image(ox,oy,image=self.photo,anchor='nw')
         if self.roi:
             x,y,bw,bh=self.roi; self.canvas.create_rectangle(ox+x*s,oy+y*s,ox+(x+bw)*s,oy+(y+bh)*s,outline='#00f0c8',width=3)
             self.canvas.create_text(ox+x*s,oy+y*s-8,text='Đối tượng',fill='#00f0c8',anchor='sw')
-    def down(self,e): self.drag=(e.x,e.y); self.roi=None
+        for item in self.cover_rois:
+            x,y,bw,bh=item['roi']; self.canvas.create_rectangle(ox+x*s,oy+y*s,ox+(x+bw)*s,oy+(y+bh)*s,outline='#ff4ac8',width=3)
+            self.canvas.create_text(ox+x*s,oy+y*s-8,text='Loại khỏi AI',fill='#ff4ac8',anchor='sw')
+    def down(self,e):
+        self.drag=(e.x,e.y)
+        if self.selection_mode.get()=='Bám theo người':self.roi=None
     def move(self,e):
         if self.drag:
-            self.show_frame(); self.canvas.create_rectangle(*self.drag,e.x,e.y,outline='#00f0c8',width=3)
+            self.show_frame(); color='#00f0c8' if self.selection_mode.get()=='Bám theo người' else '#ff4ac8'; self.canvas.create_rectangle(*self.drag,e.x,e.y,outline=color,width=3)
     def up(self,e):
         if not self.drag or self.frame is None:return
         x0,y0=self.drag; self.drag=None; ox,oy=self.offset; s=self.scale; h,w=self.frame.shape[:2]
         x1=max(0,min(w-1,int((min(x0,e.x)-ox)/s))); y1=max(0,min(h-1,int((min(y0,e.y)-oy)/s)))
         x2=max(0,min(w,int((max(x0,e.x)-ox)/s))); y2=max(0,min(h,int((max(y0,e.y)-oy)/s)))
         if x2-x1>=8 and y2-y1>=8:
-            self.roi=(x1,y1,x2-x1,y2-y1); self.show_frame(); self.status.set('Đã chọn người. Xuất clip để tracking và tạo khung hình bám theo.')
+            selected=(x1,y1,x2-x1,y2-y1)
+            if self.selection_mode.get()=='Che & loại trừ':
+                if selected[2]*selected[3]>w*h*.65: messagebox.showinfo(TITLE,'Hãy khoanh sát quanh người cần che.');return
+                if self.roi and overlap_fraction(selected,self.roi)>.5: messagebox.showinfo(TITLE,'Vùng che trùng với người đang được focus. Hãy khoanh người khác để loại trừ.');return
+                self.cover_rois.append({'roi':selected,'icon':self.icon_choice.get()}); self.show_frame()
+                self.status.set(f'Đã thêm vùng che #{len(self.cover_rois)}; người này sẽ bị phủ icon trong AI scan và clip xuất.')
+            else:
+                self.roi=selected; self.show_frame(); self.status.set('Đã chọn người cần focus. Chuyển sang “Che & loại trừ” để bỏ các người dễ gây nhầm.')
     def clear_roi(self): self.roi=None; self.show_frame(); self.status.set('Kéo chuột khoanh quanh học viên cần bám.')
+    def clear_covers(self): self.cover_rois=[]; self.show_frame(); self.status.set('Đã xóa các vùng che.')
     def output_size(self,fw,fh):
         a=self.aspect.get()
         ratio={'Dọc 9:16':9/16,'Vuông 1:1':1,'Ngang 16:9':16/9}[a]
@@ -164,21 +221,27 @@ class MotionTrackApp:
         except ValueError: messagebox.showerror(TITLE,'Thời lượng cần là số giây.');return
         p=filedialog.asksaveasfilename(title='Lưu video tracking',defaultextension='.mp4',initialfile='tracking.mp4',filetypes=[('MP4','*.mp4')])
         if not p:return
-        start=self.pos; roi=self.roi; self.busy=True; self.status.set('Đang tracking và xuất video…')
-        threading.Thread(target=self._render,args=(p,start,roi,secs),daemon=True).start()
+        start=self.pos; roi=self.roi; covers=[dict(item) for item in self.cover_rois]; self.busy=True
+        self.status.set(f'Đang tracking, che {len(covers)} người và xuất video…')
+        threading.Thread(target=self._render,args=(p,start,roi,secs,covers),daemon=True).start()
         self.root.after(400,self._poll)
     def _poll(self):
         if self.worker_done:
             self.busy=False; self.status.set(self.worker_done); self.worker_done='';return
         self.root.after(400,self._poll)
-    def _render(self,out,start,roi,secs):
+    def _render(self,out,start,roi,secs,cover_rois=None):
         proc=None; temp=None
         try:
+            cover_rois=cover_rois or []
             cap=cv2.VideoCapture(self.path); fps=cap.get(cv2.CAP_PROP_FPS) or 30; fw=int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)); fh=int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             ow,oh=self.output_size(fw,fh); nframes=min(int(secs*fps),max(1,self.total-start))
             x,y,bw,bh=roi; tracker=create_cv_tracker(); cap.set(cv2.CAP_PROP_POS_FRAMES,start); ok,first=cap.read()
             if not ok:raise RuntimeError('Không đọc được khung hình đã chọn.')
             tracker.init(first,tuple(int(v) for v in roi)); smooth=self.smooth.get(); cx=x+bw/2; cy=y+bh/2; alpha=1-smooth
+            cover_tracks=[]
+            for item in cover_rois:
+                cover_tracker=create_cv_tracker(); cover_box=tuple(int(v) for v in item['roi']); cover_tracker.init(first,cover_box)
+                cover_tracks.append({'tracker':cover_tracker,'box':cover_box,'icon':item['icon']})
             appearance=color_signature(first,roi); target_id=None; ai_model=None; ai_device='cpu'; ai_note='OpenCV CSRT dự phòng (chưa cài AI)'
             detect_interval=3
             try:
@@ -204,18 +267,31 @@ class MotionTrackApp:
                 if i:
                     ok,frame=cap.read()
                     if not ok:break
+                # Track excluded people separately, then put their opaque stickers on
+                # the analysis frame before YOLO sees it.
+                active_cover_boxes=[]
+                for cover in cover_tracks:
+                    if i:
+                        try:
+                            cover_good,cover_box=cover['tracker'].update(frame)
+                            if cover_good:cover['box']=safe_box(cover_box,fw,fh)
+                        except Exception:pass
+                    active_cover_boxes.append(cover['box'])
+                scan_frame=frame.copy()
+                for cover in cover_tracks:scan_frame=draw_icon_mask(scan_frame,cover['box'],cover['icon'])
                 # Keep a local tracker running every frame for brief detector misses.
                 cv_good,cv_box=tracker.update(frame) if i else (True,roi)
                 chosen=None
                 if ai_model is not None and i%detect_interval==0:
                     try:
-                        results=ai_model.track(frame,persist=True,tracker='botsort.yaml',classes=[0],imgsz=960 if ai_device==0 else 640,conf=.12,device=ai_device,verbose=False)
+                        results=ai_model.track(scan_frame,persist=True,tracker='botsort.yaml',classes=[0],imgsz=960 if ai_device==0 else 640,conf=.12,device=ai_device,verbose=False)
                         dets=[]
                         if results and results[0].boxes is not None:
                             boxes=results[0].boxes
                             xyxy=boxes.xyxy.cpu().numpy(); ids=boxes.id.cpu().numpy().astype(int) if boxes.id is not None else [-1]*len(xyxy)
                             for b,tid in zip(xyxy,ids):
-                                xx,yy,xx2,yy2=b; tid=int(tid); dets.append((tid if tid>=0 else None,(xx,yy,xx2-xx,yy2-yy)))
+                                xx,yy,xx2,yy2=b; tid=int(tid); candidate=(xx,yy,xx2-xx,yy2-yy)
+                                if not overlaps_mask(candidate,active_cover_boxes):dets.append((tid if tid>=0 else None,candidate))
                         # Keep the current persistent ID whenever it is present.
                         if target_id is not None:
                             chosen=next((b for tid,b in dets if tid==target_id),None)
@@ -261,7 +337,9 @@ class MotionTrackApp:
                 if cropw/croph > ow/oh:cropw=int(croph*ow/oh)
                 else:croph=int(cropw*oh/ow)
                 left=max(0,min(fw-cropw,int(cx-cropw/2))); top=max(0,min(fh-croph,int(cy-croph/2)))
-                crop=frame[top:top+croph,left:left+cropw]
+                output_frame=frame.copy()
+                for cover in cover_tracks:output_frame=draw_icon_mask(output_frame,cover['box'],cover['icon'])
+                crop=output_frame[top:top+croph,left:left+cropw]
                 proc.stdin.write(cv2.resize(crop,(ow,oh),interpolation=cv2.INTER_AREA).tobytes())
             proc.stdin.close(); err=proc.stderr.read().decode('utf-8','replace'); code=proc.wait(); cap.release()
             if code:raise RuntimeError(err[-500:] or 'FFmpeg xuất video lỗi.')
@@ -270,7 +348,7 @@ class MotionTrackApp:
             m=subprocess.run(mux,capture_output=True,text=True)
             if m.returncode:os.replace(temp,out)
             else:os.remove(temp)
-            self.worker_done='Xuất xong: '+out+' | '+ai_note
+            self.worker_done='Xuất xong: '+out+' | '+ai_note+f' | đã loại {len(cover_tracks)} vùng khỏi AI'
         except Exception as e:
             if proc and proc.poll() is None:proc.kill()
             self.worker_done='Lỗi xuất video: '+str(e)

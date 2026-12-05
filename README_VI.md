@@ -25,6 +25,7 @@
 - Mở video, tua tới khung hình thấy rõ người cần bám.
 - Kéo chuột khoanh quanh người đó trong preview.
 - Nếu có người dễ bị nhầm do mặc áo giống nhau, đổi **Khi kéo chọn** sang **Che & loại trừ**, chọn icon, rồi khoanh trọn từng người cần bỏ qua. Icon sẽ phủ kín vùng đó trước khi AI quét từng khung hình và cũng xuất hiện trong clip; các detection còn chạm vùng che bị loại khỏi danh sách chọn focus.
+- Bật **Hiện cột %**, chọn giá trị 0–100 và một trong bốn góc. Thanh dọc cùng con số phần trăm sẽ được ghim cố định trên clip xuất suốt thời lượng video.
 - Chọn khung dọc 9:16, vuông 1:1 hoặc ngang 16:9; chỉnh Zoom, Mượt và thời lượng.
 - Bấm **Xuất clip** rồi chọn nơi lưu MP4.
 

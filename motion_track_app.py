@@ -78,6 +78,31 @@ def draw_icon_mask(frame,box,icon):
         d.polygon(pts,fill=(255,239,79),outline=(255,255,255))
     return cv2.cvtColor(np.asarray(im),cv2.COLOR_RGB2BGR)
 
+def draw_percent_column(frame,percentage,corner):
+    """Draw a fixed vertical percentage meter in an output-frame corner."""
+    h,w=frame.shape[:2]; percentage=max(0,min(100,int(percentage)))
+    scale=max(.65,min(1.6,min(w/900,h/600)))
+    margin=max(12,int(22*scale)); panel_w=max(58,int(76*scale)); panel_h=max(150,int(198*scale))
+    x=margin if 'trái' in corner.lower() else w-panel_w-margin
+    y=margin if 'trên' in corner.lower() else h-panel_h-margin
+    x=max(0,min(w-panel_w,x)); y=max(0,min(h-panel_h,y))
+    layer=frame.copy()
+    cv2.rectangle(layer,(x,y),(x+panel_w,y+panel_h),(20,24,30),-1)
+    frame=cv2.addWeighted(layer,.78,frame,.22,0)
+    border=max(1,int(2*scale)); cv2.rectangle(frame,(x,y),(x+panel_w,y+panel_h),(220,228,235),border)
+    label=f'{percentage}%'; font=cv2.FONT_HERSHEY_SIMPLEX; font_scale=.62*scale; thick=max(1,int(2*scale))
+    (tw,th),_=cv2.getTextSize(label,font,font_scale,thick)
+    cv2.putText(frame,label,(x+(panel_w-tw)//2,y+max(th+8,int(33*scale))),font,font_scale,(255,255,255),thick,cv2.LINE_AA)
+    bx=x+max(12,int(17*scale)); by=y+max(48,int(57*scale)); bw=panel_w-2*(bx-x); bh=panel_h-(by-y)-max(13,int(18*scale))
+    cv2.rectangle(frame,(bx,by),(bx+bw,by+bh),(70,78,86),-1)
+    fill_h=int(bh*percentage/100)
+    if fill_h:
+        cv2.rectangle(frame,(bx+2,by+bh-fill_h),(bx+bw-2,by+bh-2),(0,210,220),-1)
+    for tick in (25,50,75):
+        yy=by+bh-int(bh*tick/100)
+        cv2.line(frame,(bx,yy),(bx+bw,yy),(180,190,198),max(1,int(scale)),cv2.LINE_AA)
+    return frame
+
 class OpticalFlowBoxTracker:
     """Lightweight frame-to-frame motion tracker used between AI detections."""
     def init(self,frame,box):
@@ -108,6 +133,7 @@ class MotionTrackApp:
         self.fps=30; self.total=0; self.pos=0; self.playing=False; self.busy=False; self.scale=1; self.offset=(0,0)
         self.status=tk.StringVar(value='Mở video, chọn thời điểm có người rõ, rồi kéo chuột khoanh người đó.')
         self.selection_mode=tk.StringVar(value='Bám theo người'); self.icon_choice=tk.StringVar(value='Mặt cười')
+        self.show_percent=tk.BooleanVar(value=False); self.percent_value=tk.StringVar(value='75'); self.percent_corner=tk.StringVar(value='Trên phải')
         self._ui()
         if source and os.path.isfile(source): self.open_video(source)
 
@@ -132,6 +158,15 @@ class MotionTrackApp:
         ttk.Combobox(coverbar,textvariable=self.icon_choice,state='readonly',width=13,values=['Mặt cười','Ngôi sao','Tia chớp']).pack(side='left')
         tk.Button(coverbar,text='Xóa tất cả vùng che',command=self.clear_covers,bg='#343a40',fg='white',relief='flat',padx=9,pady=5).pack(side='left',padx=12)
         tk.Label(coverbar,text='Ở chế độ Che: khoanh trọn người cần loại. Icon che kín họ trong khung hình AI quét và video xuất.',fg='#aeb9c2',bg='#1b1e23',anchor='w').pack(side='left',fill='x',expand=True)
+        percentbar=tk.Frame(self.root,bg='#202329',padx=12,pady=5); percentbar.pack(fill='x')
+        tk.Checkbutton(percentbar,text='Hiện cột %',variable=self.show_percent,command=self.show_frame,bg='#202329',fg='white',selectcolor='#343a40',activebackground='#202329',activeforeground='white').pack(side='left')
+        tk.Label(percentbar,text='Giá trị:',fg='white',bg='#202329').pack(side='left',padx=(10,5))
+        percent_spin=tk.Spinbox(percentbar,from_=0,to=100,increment=1,textvariable=self.percent_value,width=5,justify='center'); percent_spin.pack(side='left')
+        percent_spin.bind('<KeyRelease>',lambda e:self.show_frame()); percent_spin.bind('<<Increment>>',lambda e:self.show_frame())
+        tk.Label(percentbar,text='Góc:',fg='white',bg='#202329').pack(side='left',padx=(12,5))
+        percent_position=ttk.Combobox(percentbar,textvariable=self.percent_corner,state='readonly',width=13,values=['Trên trái','Trên phải','Dưới trái','Dưới phải']); percent_position.pack(side='left')
+        percent_position.bind('<<ComboboxSelected>>',lambda e:self.show_frame())
+        tk.Label(percentbar,text='Thanh hiển thị cố định trong góc video xuất.',fg='#aeb9c2',bg='#202329',anchor='w').pack(side='left',padx=12)
         self.canvas=tk.Canvas(self.root,bg='#090a0c',highlightthickness=0,cursor='crosshair'); self.canvas.pack(fill='both',expand=True,padx=10,pady=(10,4))
         self.canvas.bind('<ButtonPress-1>',self.down); self.canvas.bind('<B1-Motion>',self.move); self.canvas.bind('<ButtonRelease-1>',self.up); self.canvas.bind('<Configure>',lambda e:self.show_frame())
         bottom=tk.Frame(self.root,bg='#17191d',padx=10,pady=7); bottom.pack(fill='x')
@@ -174,6 +209,9 @@ class MotionTrackApp:
         rw,rh=int(w*s),int(h*s); self.offset=((cw-rw)//2,(ch-rh)//2)
         preview=self.frame.copy()
         for item in self.cover_rois: preview=draw_icon_mask(preview,item['roi'],item['icon'])
+        if self.show_percent.get():
+            try: preview=draw_percent_column(preview,int(self.percent_value.get()),self.percent_corner.get())
+            except (ValueError,tk.TclError): pass
         rgb=cv2.cvtColor(preview,cv2.COLOR_BGR2RGB); im=Image.fromarray(rgb).resize((rw,rh)); self.photo=ImageTk.PhotoImage(im)
         self.canvas.delete('all'); ox,oy=self.offset; self.canvas.create_image(ox,oy,image=self.photo,anchor='nw')
         if self.roi:
@@ -219,17 +257,19 @@ class MotionTrackApp:
             if rw*rh>fw*fh*.55: messagebox.showinfo(TITLE,'Vùng chọn đang quá lớn. Hãy khoanh sát quanh một học viên rồi xuất lại.');return
         try: secs=max(.5,min(float(self.duration.get()),600))
         except ValueError: messagebox.showerror(TITLE,'Thời lượng cần là số giây.');return
+        try: percentage=max(0,min(100,int(self.percent_value.get())))
+        except (ValueError,tk.TclError): messagebox.showerror(TITLE,'Phần trăm phải là số nguyên từ 0 đến 100.');return
         p=filedialog.asksaveasfilename(title='Lưu video tracking',defaultextension='.mp4',initialfile='tracking.mp4',filetypes=[('MP4','*.mp4')])
         if not p:return
-        start=self.pos; roi=self.roi; covers=[dict(item) for item in self.cover_rois]; self.busy=True
+        start=self.pos; roi=self.roi; covers=[dict(item) for item in self.cover_rois]; show_percent=self.show_percent.get(); percent_corner=self.percent_corner.get(); self.busy=True
         self.status.set(f'Đang tracking, che {len(covers)} người và xuất video…')
-        threading.Thread(target=self._render,args=(p,start,roi,secs,covers),daemon=True).start()
+        threading.Thread(target=self._render,args=(p,start,roi,secs,covers,show_percent,percentage,percent_corner),daemon=True).start()
         self.root.after(400,self._poll)
     def _poll(self):
         if self.worker_done:
             self.busy=False; self.status.set(self.worker_done); self.worker_done='';return
         self.root.after(400,self._poll)
-    def _render(self,out,start,roi,secs,cover_rois=None):
+    def _render(self,out,start,roi,secs,cover_rois=None,show_percent=False,percentage=75,percent_corner='Trên phải'):
         proc=None; temp=None
         try:
             cover_rois=cover_rois or []
@@ -340,7 +380,9 @@ class MotionTrackApp:
                 output_frame=frame.copy()
                 for cover in cover_tracks:output_frame=draw_icon_mask(output_frame,cover['box'],cover['icon'])
                 crop=output_frame[top:top+croph,left:left+cropw]
-                proc.stdin.write(cv2.resize(crop,(ow,oh),interpolation=cv2.INTER_AREA).tobytes())
+                rendered=cv2.resize(crop,(ow,oh),interpolation=cv2.INTER_AREA)
+                if show_percent:rendered=draw_percent_column(rendered,percentage,percent_corner)
+                proc.stdin.write(rendered.tobytes())
             proc.stdin.close(); err=proc.stderr.read().decode('utf-8','replace'); code=proc.wait(); cap.release()
             if code:raise RuntimeError(err[-500:] or 'FFmpeg xuất video lỗi.')
             # Restore original audio from the same start position, when the source has audio.
